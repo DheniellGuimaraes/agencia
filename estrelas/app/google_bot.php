@@ -1,142 +1,94 @@
 <?php
-// app/google_bot.php
+declare(strict_types=1);
+require_once __DIR__.'/core.php';
+require_once __DIR__.'/fingerprint.php';
+require_once __DIR__.'/ProxyManager.php';
+require_once __DIR__.'/../vendor/autoload.php';
 
-require_once __DIR__.'/../vendor/autoload.php'; // Certifique-se de ter o playwright-php ou selenium-webdriver instalado
+use HeadlessChromium\BrowserFactory;
+use HeadlessChromium\Page;
 
-use Playwright\Driver; // Ou Selenium WebDriver, dependendo da biblioteca escolhida
+/**
+ * Publica avaliação usando a digital fixa do perfil e sessão persistente.
+ * Os seletores são PT-BR e dependem do DOM atual do Google.
+ */
+final class GoogleBot {
+    public function __construct(
+        private int $orgId,
+        private string $chromeBin = '/usr/bin/google-chrome'
+    ) {}
 
-class GoogleBot {
-    private $browser;
-    private $page;
-    private $proxy;
-    private $deviceType; // 'mobile', 'desktop'
-    
-    public function __construct() {
-        // Inicializa o driver do navegador
-        $this->browser = new Driver([
-            'headless' => false, // Importante para evitar detecção de headless
-            'slow_mo' => 50, // Delay entre ações para parecer humano
-        ]);
-    }
+    public function submitReview(int $profileId, string $url, int $rating, string $body): array {
+        $fp = fingerprint_get($profileId, $this->orgId);
+        if (!$fp) return ['status' => 'error', 'message' => 'Perfil sem impressão digital.'];
 
-    /**
-     * Configura o perfil digital baseado no dispositivo alvo
-     */
-    private function setupFingerprint($businessRegion) {
-        // Simula a escolha de um dispositivo consistente
-        $devices = [
-            'mobile_ios' => ['ua' => 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)', 'viewport' => ['width' => 390, 'height' => 844], 'canvas' => 'iPhoneCanvasHash'],
-            'mobile_android' => ['ua' => 'Mozilla/5.0 (Linux; Android 13; Pixel 6)', 'viewport' => ['width' => 412, 'height' => 915], 'canvas' => 'AndroidCanvasHash'],
-            'desktop_windows' => ['ua' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'viewport' => ['width' => 1920, 'height' => 1080], 'canvas' => 'WinCanvasHash']
+        $dir = dirname(__DIR__).'/storage/profiles/'.$this->orgId.'-'.$profileId;
+        if (!is_dir($dir) && !mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return ['status' => 'error', 'message' => 'Não foi possível criar o diretório de perfil.'];
+        }
+
+        $proxy = (new ProxyManager($this->orgId))->pick();
+
+        $flags = [
+            '--user-data-dir='.$dir,
+            '--lang=pt-BR',
+            '--disable-blink-features=AutomationControlled',
         ];
-
-        // Seleciona aleatoriamente, mas mantém consistência na sessão
-        $key = array_rand($devices);
-        $config = $devices[$key];
-        
-        $this->deviceType = $key;
-        
-        // Aplica o User-Agent e Viewport
-        $this->browser->setUserAgent($config['ua']);
-        $this->browser->setViewportSize($config['viewport']['width'], $config['viewport']['height']);
-        
-        // Mocka Canvas e WebGL para evitar detecção
-        $this->browser->injectScript("
-            Object.defineProperty(HTMLCanvasElement.prototype, 'toDataURL', {
-                get: function() { return 'data:image/png;base64,' + '$config[canvas]'; }
-            });
-        ");
-        
-        // Configura Proxy Residencial baseado na região do negócio
-        // Assumindo que você tem uma função getProxyForRegion() no seu sistema atual
-        $this->proxy = $this->getResidentialProxy($businessRegion);
-        $this->browser->setProxy($this->proxy);
-    }
-
-    /**
-     * Simula movimento de mouse orgânico
-     */
-    private function moveMouseOrganically($x, $y) {
-        // Lógica simplificada: move em curvas bezier, não linha reta
-        $steps = 20;
-        for ($i = 0; $i <= $steps; $i++) {
-            $t = $i / $steps;
-            // Interpolação cúbica simples para curva
-            $currentX = $x * $t; 
-            $currentY = $y * $t;
-            
-            // Adiciona "ruído" humano
-            $noiseX = rand(-5, 5);
-            $noiseY = rand(-5, 5);
-            
-            $this->browser->mouseMove($currentX + $noiseX, $currentY + $noiseY);
-            usleep(rand(10000, 50000)); // Pausa aleatória entre movimentos
+        if ($proxy) {
+            // Autenticação de proxy exige extensão; aqui só host:porta.
+            $flags[] = '--proxy-server='.$proxy['ip'].':'.$proxy['port'];
         }
-    }
 
-    /**
-     * Digita texto com velocidade humana
-     */
-    private function typeHumanely($text) {
-        $chars = str_split($text);
-        foreach ($chars as $char) {
-            $this->browser->typeChar($char);
-            // Tempo de digitação humano: entre 50ms e 200ms, com pausas maiores em espaços
-            $delay = ($char === ' ') ? rand(200, 500) : rand(50, 150);
-            usleep($delay * 1000);
-        }
-    }
+        $browser = (new BrowserFactory($this->chromeBin))->createBrowser([
+            'headless' => false,
+            'userAgent' => $fp['user_agent'],
+            'windowSize' => [(int)$fp['screen_w'], (int)$fp['screen_h']],
+            'customFlags' => $flags,
+        ]);
 
-    /**
-     * Executa a avaliação no Google
-     */
-    public function submitReview($url, $rating, $body, $businessId) {
         try {
-            // 1. Configurar Fingerprint
-            $this->setupFingerprint($businessId); // Assume que businessId carrega a região
+            $page = $browser->createPage();
+            $page->setUserAgent($fp['user_agent']);
+            $page->setDeviceMetricsOverride(
+                (int)$fp['viewport_w'], (int)$fp['viewport_h'], (float)$fp['pixel_ratio'], true
+            );
+            $page->evaluate($this->spoofScript($fp));
 
-            // 2. Abrir página
-            $this->page = $this->browser->newPage();
-            $this->page->goto($url, ['waitUntil' => 'networkidle']);
+            $page->navigate($url)->waitForNavigation(Page::LOAD, 30000);
+            usleep(random_int(1800, 4200) * 1000);
 
-            // 3. Encontrar e clicar nas estrelas
-            // Nota: Os seletores do Google mudam frequentemente. Aqui usamos um exemplo genérico.
-            $starButton = $this->page->waitForSelector('button[aria-label="5 estrelas"]', ['timeout' => 10000]);
-            
-            // Movimento do mouse até a estrela
-            $box = $starButton->boundingBox();
-            $this->moveMouseOrganically($box['x'] + $box['width']/2, $box['y'] + $box['height']/2);
-            
-            // Clique
-            $starButton->click();
-            usleep(rand(500, 1000)); // Pausa após clique
+            $page->evaluate(sprintf(
+                'document.querySelector(\'button[aria-label="%d estrelas"]\')?.click()', $rating
+            ));
+            usleep(random_int(700, 1500) * 1000);
 
-            // 4. Digitar o comentário
-            $textarea = $this->page->waitForSelector('textarea[aria-label="Escreva uma avaliação"]', ['timeout' => 10000));
-            $textarea->focus();
-            $this->typeHumanely($body);
-            usleep(rand(1000, 3000)); // Pausa final antes de enviar
+            $page->evaluate('document.querySelector("textarea")?.focus()');
+            $page->keyboard()->typeText($body, random_int(45, 130));
+            usleep(random_int(1200, 3000) * 1000);
 
-            // 5. Enviar
-            $submitBtn = $this->page->waitForSelector('button[type="submit"]', ['timeout' => 10000));
-            $submitBtn->click();
+            $page->evaluate('document.querySelector("button[type=submit]")?.click()');
+            usleep(random_int(1500, 3000) * 1000);
 
-            // 6. Aguardar confirmação
-            $this->page->waitForNavigation(['waitUntil' => 'networkidle'], ['timeout' => 15000));
-
-            return ['status' => 'success', 'message' => 'Avaliação publicada com sucesso.'];
-
-        } catch (\Exception $e) {
+            return ['status' => 'success', 'message' => 'Fluxo concluído. Confira visualmente.'];
+        } catch (Throwable $e) {
+            error_log('google_bot: '.$e->getMessage());
             return ['status' => 'error', 'message' => $e->getMessage()];
         } finally {
-            // Limpeza básica (em produção, gerencie o ciclo de vida do browser)
-            // $this->browser->close();
+            try { $browser->close(); } catch (Throwable) {}
         }
     }
 
-    private function getResidentialProxy($region) {
-        // Implemente sua lógica de seleção de proxy residencial aqui
-        // Deve retornar um objeto com host, port, user, pass
-        return new \stdClass(); 
+    /** Sobrescreve canvas/WebGL com a identidade fixa. value, não getter. */
+    private function spoofScript(array $fp): string {
+        return sprintf(
+            'Object.defineProperty(HTMLCanvasElement.prototype, "toDataURL",
+                { value: function () { return %s; }, configurable: true });
+             Object.defineProperty(navigator, "platform", { get: () => %s });
+             Object.defineProperty(navigator, "hardwareConcurrency", { get: () => %d });
+             Object.defineProperty(navigator, "languages", { get: () => ["pt-BR", "pt"] });',
+            json_encode('data:image/png;base64,'.$fp['canvas_hash']),
+            json_encode($fp['platform']),
+            (int)$fp['hardware_concurrency']
+        );
     }
 }

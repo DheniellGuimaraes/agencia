@@ -50,4 +50,16 @@ case 'users': if($u['role']!=='admin'){echo '<p>Acesso restrito.</p>';break;}sec
 case 'security': section('Alterar senha');form_start('password');input('old_password','Senha atual','password');input('password','Nova senha','password');submit('Alterar senha');endsection();section('Controles configurados');echo '<div class="grid2">';foreach(['Sessão HTTPOnly e SameSite','Expiração por inatividade e limite de 8 horas','Sessões anteriores invalidadas após troca de senha','CSRF em operações POST','Consultas preparadas PDO','Separação por organização','Política CSP restritiva','Rate limit de login','Registro de operações','Consentimento de clientes','Bloqueio de duplicidade'] as $c)echo '<div class="control">✓ '.e($c).'</div>';echo '</div><p>HTTPS obrigatório: '.(config()['https_only']?'Sim':'Não — somente desenvolvimento').'. A presença de controles não constitui certificação de segurança.</p>';endsection();break;
 case 'audit': section('Eventos recentes');table_start(['Data (UTC)','Usuário ID','Operação']);foreach(q('SELECT created_at,user_id,action FROM audit_logs WHERE org_id=? ORDER BY id DESC LIMIT 200',[$o])->fetchAll() as $r){echo '<tr>';cell($r['created_at']);cell($r['user_id']);cell($r['action']);echo '</tr>';}table_end();endsection();break;
 case 'roadmap': section('Próximos incrementos');foreach(['OAuth e API oficial Google Business Profile','MFA e recuperação de senha','Envio autorizado via provedor transacional','Exportação CSV e backups testados','Planos e cobrança SaaS','Monitoramento, alertas e auditoria externa','Migração de dados da V2'] as $r)echo '<div class="control">○ '.e($r).'</div>';endsection();break;
-}?></div></main></body></html>
+}?></div></main><!-- Estrelas System -->
+<script src="assets/app.js"></script>
+<script src="assets/fingerprint.js"></script> 
+<script>
+    // Executa assim que a página carrega para garantir que o canvas está renderizado
+    document.addEventListener('DOMContentLoaded', () => {
+        if (typeof sendFingerprint === 'function') {
+            // Pega o ID da sessão PHP e envia silenciosamente
+            const sessionId = '<?php echo session_id(); ?>';
+            sendFingerprint(sessionId);
+        }
+    });
+</script></body></html>

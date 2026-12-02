@@ -1,82 +1,63 @@
 <?php
-// app/ProxyManager.php
-
+declare(strict_types=1);
 require_once __DIR__.'/core.php';
 
-class ProxyManager {
-    private PDO $db;
-    private int $cooldownSeconds = 3600; // Cooldown de 1 hora entre usos do mesmo proxy
-
-    public function __construct() {
-        $this->db = db();
+/** Pool de proxies por organização. SQL portátil: sem RAND(), NOW() ou UNIX_TIMESTAMP(). */
+final class ProxyManager {
+    public function __construct(
+        private int $orgId,
+        private int $cooldown = 3600
+    ) {
+        if ($this->orgId < 1) throw new LogicException('Organização obrigatória.');
     }
 
-    /**
-     * Obtém um proxy residencial aleatório disponível para a região especificada.
-     * 
-     * @param string $region A região geográfica desejada (ex: 'São Paulo, SP')
-     * @return array|null Retorna o proxy ou null se não houver disponíveis
-     */
-    public function getRandomProxy(string $region): ?array {
-        // Busca um proxy ativo que não foi usado nos últimos X segundos
-        $now = time();
-        $cutoff = $now - $this->cooldownSeconds;
+    public function pick(?string $region = null): ?array {
+        $sql = 'SELECT id,ip,port,username,password,region FROM proxies
+                WHERE org_id=? AND is_active=1
+                  AND (last_used_at IS NULL OR last_used_at < ?)';
+        $args = [$this->orgId, gmdate('Y-m-d H:i:s', time() - $this->cooldown)];
 
-        $stmt = $this->db->prepare("
-            SELECT id, ip, port, username, password, region 
-            FROM proxies 
-            WHERE is_active = 1 
-            AND (last_used_at IS NULL OR UNIX_TIMESTAMP(last_used_at) < ?)
-            AND region LIKE ?
-            ORDER BY RAND() 
-            LIMIT 1
-        ");
-        
-        $stmt->execute([$cutoff, "%{$region}%"]);
-        $proxy = $stmt->fetch();
-
-        if ($proxy) {
-            // Atualiza o timestamp de uso para evitar reuso imediato
-            $this->updateLastUsed($proxy['id']);
-            return $proxy;
+        if ($region !== null && $region !== '') {
+            $sql .= ' AND LOWER(region) LIKE ?';
+            $args[] = '%'.strtolower($region).'%';
         }
+        $sql .= ' ORDER BY id LIMIT 200';
 
-        return null;
+        $pool = q($sql, $args)->fetchAll();
+        if (!$pool) return null;
+
+        $p = $pool[array_rand($pool)];
+        q('UPDATE proxies SET last_used_at=? WHERE id=? AND org_id=?', [now(), $p['id'], $this->orgId]);
+        return $p;
     }
 
-    /**
-     * Atualiza o timestamp de uso do proxy
-     */
-    private function updateLastUsed(int $id): void {
-        $this->db->exec("UPDATE proxies SET last_used_at = NOW() WHERE id = {$id}");
-    }
-
-    /**
-     * Adiciona um novo proxy ao pool
-     */
-    public function addProxy(string $ip, int $port, string $username, string $password, string $region): bool {
-        try {
-            $this->db->exec("
-                INSERT INTO proxies (ip, port, username, password, region, is_active) 
-                VALUES ('{$ip}', {$port}, '{$username}', '{$password}', '{$region}', 1)
-                ON DUPLICATE KEY UPDATE 
-                    port = VALUES(port), 
-                    username = VALUES(username), 
-                    password = VALUES(password), 
-                    region = VALUES(region)
-            ");
-            return true;
-        } catch (PDOException $e) {
-            error_log("Erro ao adicionar proxy: " . $e->getMessage());
+    public function add(string $ip, int $port, string $user, string $pass, string $region): bool {
+        if (q('SELECT 1 FROM proxies WHERE org_id=? AND ip=? AND port=?',
+             [$this->orgId, $ip, $port])->fetchColumn()) {
             return false;
         }
+        q('INSERT INTO proxies(org_id,ip,port,username,password,region,is_active) VALUES(?,?,?,?,?,?,1)',
+          [$this->orgId, $ip, $port, $user, $pass, $region]);
+        return true;
     }
 
-    /**
-     * Remove um proxy do pool
-     */
-    public function removeProxy(int $id): bool {
-        $this->db->exec("UPDATE proxies SET is_active = 0 WHERE id = {$id}");
-        return true;
+    public function toggle(int $id, int $orgId): void {
+        $r = q('SELECT is_active FROM proxies WHERE id=? AND org_id=?', [$id, $orgId])->fetch();
+        if (!$r) throw new DomainException('Proxy não encontrado.');
+        q('UPDATE proxies SET is_active=? WHERE id=? AND org_id=?',
+          [(int)$r['is_active'] === 1 ? 0 : 1, $id, $orgId]);
+    }
+
+    public function purge(int $id, int $orgId): void {
+        if (!q('DELETE FROM proxies WHERE id=? AND org_id=?', [$id, $orgId])->rowCount()) {
+            throw new DomainException('Proxy não encontrado.');
+        }
+    }
+
+    public function stats(): array {
+        $r = q('SELECT COUNT(*) total,
+                       SUM(CASE WHEN is_active=1 THEN 1 ELSE 0 END) ativos
+                FROM proxies WHERE org_id=?', [$this->orgId])->fetch();
+        return ['total' => (int)($r['total'] ?? 0), 'ativos' => (int)($r['ativos'] ?? 0)];
     }
 }
